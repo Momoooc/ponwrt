@@ -1,0 +1,99 @@
+name: Build HG5382A family firmware
+run-name: HG5382A with Nikki and ZeroTier
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hg5382a-family-firmware
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build HG5382A
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache source downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: hg5382a-dl-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
+          restore-keys: hg5382a-dl-
+
+      - name: Add Nikki feed and install feeds
+        run: |
+          echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main" >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure HG5382A packages
+        run: |
+          ./scripts/kconfig.pl + \
+            configs/an7581.config \
+            configs/release.config \
+            configs/hg5382a-addons.config > .config
+
+          # Limit generated device images to FiberHome HG5382A.
+          sed -i -E '/^(# )?CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*(=y| is not set)$/d' .config
+          echo 'CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_fiberhome_hg5382a=y' >> .config
+          make defconfig
+
+          for package in kmod-dummy kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun nikki luci-app-nikki luci-i18n-nikki-zh-cn mihomo-meta zerotier luci-app-zerotier; do
+            if ! grep -qx "CONFIG_PACKAGE_${package}=y" .config; then
+              echo "Required package missing from resolved config: ${package}"
+              exit 1
+            fi
+          done
+          grep -qx 'CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_fiberhome_hg5382a=y' .config
+
+      - name: Download sources
+        run: make download -j"$(nproc)"
+
+      - name: Build firmware
+        run: make -j"$(nproc)"
+
+      - name: Pack firmware and checksum
+        run: |
+          mkdir -p artifact
+          tar --zstd -cf artifact/ponwrt-hg5382a-nikki-zerotier.tar.zst \
+            -C bin/targets/airoha an7581
+          cd artifact
+          sha256sum *.tar.zst > sha256sums.txt
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-hg5382a-nikki-zerotier
+          path: |
+            artifact/*.tar.zst
+            artifact/sha256sums.txt
+          if-no-files-found: error
+          retention-days: 7
